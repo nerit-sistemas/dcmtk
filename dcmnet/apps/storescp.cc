@@ -20,6 +20,8 @@
  */
 
 #include "dcmtk/config/osconfig.h"    /* make sure OS specific configuration is included first */
+#include "dcmtk/dcmdata/dcerror.h"
+#include "dcmtk/ofstd/ofcond.h"
 
 BEGIN_EXTERN_C
 #include <sys/stat.h>
@@ -91,6 +93,7 @@ static void executeOnReception();
 static void executeEndOfStudyEvents();
 static void executeOnEndOfStudy();
 static void renameOnEndOfStudy();
+static OFCondition verifyLockFile(OFString dirName);
 static OFString replaceChars( const OFString &srcstr, const OFString &pattern, const OFString &substitute );
 static void executeCommand( const OFString &cmd );
 static void cleanChildren(pid_t pid, OFBool synch);
@@ -150,7 +153,6 @@ OFString           subdirectoryPathAndName;
 OFList<OFString>   outputFileNameArray;
 static const char *opt_execOnReception = NULL;        // default: don't execute anything on reception
 static const char *opt_execOnEndOfStudy = NULL;       // default: don't execute anything on end of study
-
 OFString           lastStudySubdirectoryPathAndName;
 static OFBool      opt_renameOnEndOfStudy = OFFalse;  // default: don't rename any files on end of study
 static long        opt_endOfStudyTimeout = -1;        // default: no end of study timeout
@@ -1718,6 +1720,7 @@ storeSCPCallback(
 {
   DIC_UI sopClass;
   DIC_UI sopInstance;
+  OFCondition cond = EC_Normal;
 
   // determine if the association shall be aborted
   if( (opt_abortDuringStore && progress->state != DIMSE_StoreBegin) ||
@@ -1934,6 +1937,16 @@ storeSCPCallback(
         // update global variables outputFileNameArray
         // (might be used in executeOnReception() and renameOnEndOfStudy)
         outputFileNameArray.push_back(OFStandard::getFilenameFromPath(tmpStr, fileName));
+      }
+
+      OFString dirName;
+      OFStandard::getDirNameFromPath(dirName, fileName);
+      cond = verifyLockFile(dirName);
+      if (cond.bad()) {
+        OFLOG_ERROR(storescpLogger, "study already locked");
+        ASC_abortAssociation((OFstatic_cast(StoreCallbackData*, callbackData))->assoc);
+        rsp->DimseStatus = STATUS_STORE_Warning_ElementsDiscarded;
+        return;
       }
 
       // determine the transfer syntax which shall be used to write the information to the file
@@ -2659,4 +2672,49 @@ static OFCondition acceptUnknownContextsWithPreferredTransferSyntaxes(
     if (cond.bad()) return cond;
   }
   return cond;
+}
+
+  static OFCondition verifyLockFile(OFString dirName) {
+    OFString lockFilePath;
+
+    #ifdef HAVE_WINDOWS_H
+    lockFilePath = dirName + "\\.lock";
+    #else
+    lockFilePath = dirName + "/.lock";
+    #endif
+
+    if (OFStandard::fileExists(lockFilePath)) {
+      FILE* f = fopen(lockFilePath.c_str(), "r");
+
+      if (f) {
+        char buffer[1024];
+        fgets(buffer, sizeof(buffer), f);
+
+        OFLOG_DEBUG(storescpLogger, "Lock file content: " << buffer);
+        
+        if (strstr(buffer, callingAETitle.c_str()) != NULL &&
+          strstr(buffer, calledAETitle.c_str()) != NULL &&
+          strstr(buffer, callingPresentationAddress.c_str()) != NULL) {
+          fclose(f);
+          return EC_Normal;
+        }
+
+        fclose(f);
+        return EC_IllegalCall;
+      }
+      
+      return EC_InternalError;
+    } else {
+      FILE* f = fopen(lockFilePath.c_str(), "w");
+
+      if (f) {
+        OFString fileContent = callingAETitle + " " + calledAETitle + " " + callingPresentationAddress;
+        fputs(fileContent.c_str(), f);
+        
+        fclose(f);
+        return EC_Normal;
+      }
+
+      return EC_InternalError;
+    }
 }

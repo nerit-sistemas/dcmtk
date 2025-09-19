@@ -3,6 +3,7 @@
 *.so
 *.a
 build
+dist
 
 # Ignore all Makefiles except the top-level one
 Makefile
