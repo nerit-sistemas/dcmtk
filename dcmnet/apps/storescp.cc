@@ -26,6 +26,7 @@
 BEGIN_EXTERN_C
 #include <sys/stat.h>
 #include <fcntl.h>       /* needed on Solaris for O_RDONLY */
+#include <unistd.h>      /* for getpid() */
 
 // On Solaris with Sun Workshop 11, <signal.h> declares signal() but <csignal> does not
 #include <signal.h>
@@ -35,6 +36,8 @@ END_EXTERN_C
 
 #ifdef HAVE_WINDOWS_H
 #include <direct.h>      /* for _mkdir() */
+#include <windows.h>     /* for CreateFile, CloseHandle */
+#include <io.h>          /* for _getpid() */
 #endif
 
 #include "dcmtk/ofstd/ofstd.h"
@@ -1941,12 +1944,15 @@ storeSCPCallback(
 
       OFString dirName;
       OFStandard::getDirNameFromPath(dirName, fileName);
-      cond = verifyLockFile(dirName);
-      if (cond.bad()) {
-        OFLOG_ERROR(storescpLogger, "study already locked");
-        ASC_abortAssociation((OFstatic_cast(StoreCallbackData*, callbackData))->assoc);
-        rsp->DimseStatus = STATUS_STORE_Warning_ElementsDiscarded;
-        return;
+
+      if (opt_sortStudyMode == ESM_StudyInstanceUID) {
+        cond = verifyLockFile(dirName);
+        if (cond.bad()) {
+          OFLOG_ERROR(storescpLogger, "study already locked");
+          ASC_abortAssociation((OFstatic_cast(StoreCallbackData*, callbackData))->assoc);
+          rsp->DimseStatus = STATUS_STORE_Warning_ElementsDiscarded;
+          return;
+        }
       }
 
       // determine the transfer syntax which shall be used to write the information to the file
@@ -2674,47 +2680,49 @@ static OFCondition acceptUnknownContextsWithPreferredTransferSyntaxes(
   return cond;
 }
 
-  static OFCondition verifyLockFile(OFString dirName) {
-    OFString lockFilePath;
+static OFCondition verifyLockFile(OFString dirName) {
+  OFString lockFilePath;
+  OFStandard::combineDirAndFilename(lockFilePath, dirName, ".lock");
 
+  OFString content = callingAETitle + " " + calledAETitle + " " + callingPresentationAddress;
+
+  FILE* file = fopen(lockFilePath.c_str(), "r");
+  OFCondition cond = EC_Normal;
+
+  if(!file) {
     #ifdef HAVE_WINDOWS_H
-    lockFilePath = dirName + "\\.lock";
+      int fileHandle;
+      _sopen_s(&fileHandle, lockFilePath.c_str(), _O_RDWR | _O_CREAT, _SH_DENYNO, _S_IREAD | _S_IWRITE);
+        
+      if (fileHandle >= 0) {
+        _write(fileHandle, content.c_str(), content.length());
+        _close(fileHandle);
+      } else {
+        cond = EC_InternalError;
+      }
+
     #else
-    lockFilePath = dirName + "/.lock";
+      int fileHandle = open(lockFilePath.c_str(), O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
+     
+      if (fileHandle >= 0) {
+        write(fileHandle, content.c_str(), content.length());
+        close(fileHandle);
+      } else {
+        cond = EC_InternalError;
+      }
     #endif
+     return cond;
+  }
 
-    if (OFStandard::fileExists(lockFilePath)) {
-      FILE* f = fopen(lockFilePath.c_str(), "r");
+  char buffer[256] {};
+  fgets(buffer, sizeof(buffer), file);
+  fclose(file);
+  
+  if (strstr(buffer, callingAETitle.c_str()) != NULL &&
+    strstr(buffer, calledAETitle.c_str()) != NULL
+  ) {
+    return EC_Normal;
+  }
 
-      if (f) {
-        char buffer[1024];
-        fgets(buffer, sizeof(buffer), f);
-
-        OFLOG_DEBUG(storescpLogger, "Lock file content: " << buffer);
-        
-        if (strstr(buffer, callingAETitle.c_str()) != NULL &&
-          strstr(buffer, calledAETitle.c_str()) != NULL &&
-          strstr(buffer, callingPresentationAddress.c_str()) != NULL) {
-          fclose(f);
-          return EC_Normal;
-        }
-
-        fclose(f);
-        return EC_IllegalCall;
-      }
-      
-      return EC_InternalError;
-    } else {
-      FILE* f = fopen(lockFilePath.c_str(), "w");
-
-      if (f) {
-        OFString fileContent = callingAETitle + " " + calledAETitle + " " + callingPresentationAddress;
-        fputs(fileContent.c_str(), f);
-        
-        fclose(f);
-        return EC_Normal;
-      }
-
-      return EC_InternalError;
-    }
+  return EC_IllegalCall;
 }
