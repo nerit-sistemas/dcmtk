@@ -20,10 +20,13 @@
  */
 
 #include "dcmtk/config/osconfig.h"    /* make sure OS specific configuration is included first */
+#include "dcmtk/dcmdata/dcerror.h"
+#include "dcmtk/ofstd/ofcond.h"
 
 BEGIN_EXTERN_C
 #include <sys/stat.h>
 #include <fcntl.h>       /* needed on Solaris for O_RDONLY */
+#include <unistd.h>      /* for getpid() */
 
 // On Solaris with Sun Workshop 11, <signal.h> declares signal() but <csignal> does not
 #include <signal.h>
@@ -33,6 +36,8 @@ END_EXTERN_C
 
 #ifdef HAVE_WINDOWS_H
 #include <direct.h>      /* for _mkdir() */
+#include <windows.h>     /* for CreateFile, CloseHandle */
+#include <io.h>          /* for _getpid() */
 #endif
 
 #include "dcmtk/ofstd/ofstd.h"
@@ -91,6 +96,7 @@ static void executeOnReception();
 static void executeEndOfStudyEvents();
 static void executeOnEndOfStudy();
 static void renameOnEndOfStudy();
+static OFCondition verifyLockFile(OFString dirName);
 static OFString replaceChars( const OFString &srcstr, const OFString &pattern, const OFString &substitute );
 static void executeCommand( const OFString &cmd );
 static void cleanChildren(pid_t pid, OFBool synch);
@@ -150,7 +156,6 @@ OFString           subdirectoryPathAndName;
 OFList<OFString>   outputFileNameArray;
 static const char *opt_execOnReception = NULL;        // default: don't execute anything on reception
 static const char *opt_execOnEndOfStudy = NULL;       // default: don't execute anything on end of study
-
 OFString           lastStudySubdirectoryPathAndName;
 static OFBool      opt_renameOnEndOfStudy = OFFalse;  // default: don't rename any files on end of study
 static long        opt_endOfStudyTimeout = -1;        // default: no end of study timeout
@@ -1718,6 +1723,7 @@ storeSCPCallback(
 {
   DIC_UI sopClass;
   DIC_UI sopInstance;
+  OFCondition cond = EC_Normal;
 
   // determine if the association shall be aborted
   if( (opt_abortDuringStore && progress->state != DIMSE_StoreBegin) ||
@@ -1934,6 +1940,19 @@ storeSCPCallback(
         // update global variables outputFileNameArray
         // (might be used in executeOnReception() and renameOnEndOfStudy)
         outputFileNameArray.push_back(OFStandard::getFilenameFromPath(tmpStr, fileName));
+      }
+
+      OFString dirName;
+      OFStandard::getDirNameFromPath(dirName, fileName);
+
+      if (opt_sortStudyMode == ESM_StudyInstanceUID) {
+        cond = verifyLockFile(dirName);
+        if (cond.bad()) {
+          OFLOG_ERROR(storescpLogger, "study already locked");
+          ASC_abortAssociation((OFstatic_cast(StoreCallbackData*, callbackData))->assoc);
+          rsp->DimseStatus = STATUS_STORE_Warning_ElementsDiscarded;
+          return;
+        }
       }
 
       // determine the transfer syntax which shall be used to write the information to the file
@@ -2659,4 +2678,51 @@ static OFCondition acceptUnknownContextsWithPreferredTransferSyntaxes(
     if (cond.bad()) return cond;
   }
   return cond;
+}
+
+static OFCondition verifyLockFile(OFString dirName) {
+  OFString lockFilePath;
+  OFStandard::combineDirAndFilename(lockFilePath, dirName, ".lock");
+
+  OFString content = callingAETitle + " " + calledAETitle + " " + callingPresentationAddress;
+
+  FILE* file = fopen(lockFilePath.c_str(), "r");
+  OFCondition cond = EC_Normal;
+
+  if(!file) {
+    #ifdef HAVE_WINDOWS_H
+      int fileHandle;
+      _sopen_s(&fileHandle, lockFilePath.c_str(), _O_RDWR | _O_CREAT, _SH_DENYNO, _S_IREAD | _S_IWRITE);
+        
+      if (fileHandle >= 0) {
+        _write(fileHandle, content.c_str(), content.length());
+        _close(fileHandle);
+      } else {
+        cond = EC_InternalError;
+      }
+
+    #else
+      int fileHandle = open(lockFilePath.c_str(), O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
+     
+      if (fileHandle >= 0) {
+        write(fileHandle, content.c_str(), content.length());
+        close(fileHandle);
+      } else {
+        cond = EC_InternalError;
+      }
+    #endif
+     return cond;
+  }
+
+  char buffer[256] {};
+  fgets(buffer, sizeof(buffer), file);
+  fclose(file);
+  
+  if (strstr(buffer, callingAETitle.c_str()) != NULL &&
+    strstr(buffer, calledAETitle.c_str()) != NULL
+  ) {
+    return EC_Normal;
+  }
+
+  return EC_IllegalCall;
 }
